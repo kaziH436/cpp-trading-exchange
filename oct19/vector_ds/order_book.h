@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -60,6 +61,21 @@ public:
 
     std::size_t restingOrderCount() const noexcept {
         return orderIdToIndex_.size();
+    }
+
+    // Best resting prices read from the cached best-level indices (O(1)).
+    std::optional<Price> bestBid() const {
+        if (bestBidIdx_ == kNoLevel) {
+            return std::nullopt;
+        }
+        return indexToPrice(bestBidIdx_);
+    }
+
+    std::optional<Price> bestAsk() const {
+        if (bestAskIdx_ == kNoLevel) {
+            return std::nullopt;
+        }
+        return indexToPrice(bestAskIdx_);
     }
 
     // These orders are intentionally kept outside the book while the market-order
