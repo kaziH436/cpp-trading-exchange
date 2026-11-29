@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+using namespace std; 
 
 class OrderBook {
 public:
@@ -195,7 +196,7 @@ private:
 
     // Number of ladder slots needed to cover minPrice..maxPrice in tickSize steps.
     static std::size_t validatedTickCount(Price minPrice, Price maxPrice, Price tickSize) {
-        const auto lo = static_cast<std::int64_t>(minPrice);
+        const auto lo = static_cast<std::int64_t>(minPrice); // why are all 64 bits? whats the diff between 32 and 64 and which to use? maybe 0.01 and .1 will be 10k and thats less than 2^32? so size_t is possible
         const auto hi = static_cast<std::int64_t>(maxPrice);
         const auto tick = static_cast<std::int64_t>(tickSize);
         if (tick <= 0) {
@@ -223,7 +224,7 @@ private:
     }
 
     // Caller must have checked isPriceOnLadder(price).
-    std::uint32_t priceToIndex(Price price) const {
+    std::uint32_t priceToIndex(Price price) const { // whats teh data type, is it int or float or??
         const std::int64_t offset =
             static_cast<std::int64_t>(price) - static_cast<std::int64_t>(minPrice_);
         return static_cast<std::uint32_t>(offset / static_cast<std::int64_t>(tickSize_));

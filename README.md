@@ -27,3 +27,6 @@ examples/    # standalone benchmarks and demos
 # go over the code functions 
 # benchmark results between different data structures so 1. different operations per data structures and 2. different workloads
   # Takeaway for the best data structure
+
+# cpp: go through the logic of different operations like adding order 
+# h files is an interface 
