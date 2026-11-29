@@ -23,3 +23,7 @@ exchange/
   market_data/    # market-data feed handler
 examples/    # standalone benchmarks and demos
 ```
+# system design
+# go over the code functions 
+# benchmark results between different data structures so 1. different operations per data structures and 2. different workloads
+  # Takeaway for the best data structure
