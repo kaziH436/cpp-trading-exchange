@@ -33,3 +33,8 @@
 
 - Optimize for the particular workflow rather than using a general-purpose data structure.
 - Instead of spreading prices across a large range of values
+
+// with linked list: 2 points can do the same thing 
+    // vectors will struggle when there are cancels: 
+        // add to the back 
+        // remove from the front 

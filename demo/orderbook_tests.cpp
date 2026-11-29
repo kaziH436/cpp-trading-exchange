@@ -1,14 +1,9 @@
-// Google Test suite for the tick-indexed ladder order book (OrderBook in order_book.h).
-//
+
 // Sections:
 //   1. Core behavior (matching, price priority, FIFO, market orders, pool, cancel)
 //   2. Ladder specifics (price range and tick checks, best-level pointers, level counts)
 //   3. Randomized comparison against a deliberately simple reference book
-//
-// The heap-only features (update, disconnect, self-trade prevention, Order::setRemaining)
-// are not part of the ladder book, so their tests are not included here.
-
-#include "order_book.h"
+#include "tick_orderbook.h"
 
 #include <gtest/gtest.h>
 
@@ -45,10 +40,6 @@ class LadderBookTest : public ::testing::Test {
 protected:
     OrderBook book{"AAPL", 64, kMinPrice, kMaxPrice, kTick};
 };
-
-// =====================================================================================
-// 1. Core behavior
-// =====================================================================================
 
 TEST_F(LadderBookTest, StartsEmpty) {
     EXPECT_EQ(book.ticker(), "AAPL");

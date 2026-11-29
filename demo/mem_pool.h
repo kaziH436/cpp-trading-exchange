@@ -3,19 +3,16 @@
 
 // Memory Pool coding
 // Eliminate heap allocation at runtime (pre-allocate everything upfront):
-// must be fixed size though vector is dynamic memory
-// Keep hot objects cache-local in a contiguous vector?
-// Avoid any per-allocation overhead
+// using a vector instead of a linked list to find free spaces?
 
 
-//using a vector instead of a linked list to find free spaces?
 #pragma once
 
 #include <vector>
 #include <cstddef>
-#include <cstdint>    // CHANGE: Added for std::uint32_t pool indices.
-#include <limits>     // CHANGE: Added for the invalid-index marker.
-#include <stdexcept>  // CHANGE: Added for get() validation.
+#include <cstdint>    
+#include <limits>     
+#include <stdexcept>  
 #include <new>
 #include <utility>
 
@@ -24,8 +21,6 @@ using namespace std;
 template <typename T>
 class MemPool final {
 public:
-
-    // CHANGE: Added an index type matching Order::prev and Order::next.
     using Index = std::uint32_t;
 
     // CHANGE: Represents an invalid index, equivalent in value to kNullIndex
@@ -33,28 +28,16 @@ public:
     static constexpr Index kInvalidIndex =
         std::numeric_limits<Index>::max();
 
-    explicit MemPool(size_t num_elems)
-        : slots(num_elems), in_use(num_elems, false) {}
+    explicit MemPool(size_t num_elems): slots(num_elems), in_use(num_elems, false) {}
 
-    // CHANGE: Now returns a pool index instead of T*.
-    // Returns kInvalidIndex when no free slot is available.
-    // Removed noexcept because constructing T can throw an exception.
     template <typename... Args>
     Index allocate(Args&&... args) {
         for (size_t i = 0; i < in_use.size(); ++i) {
             if (!in_use[i]) {
-
                 void* raw_memory = slots[i].storage;
-
                 T* obj = new (raw_memory)
                     T(std::forward<Args>(args)...);
-
-                // CHANGE: Mark the slot in use AFTER construction succeeds.
-                // Otherwise, a constructor exception could leave the slot
-                // incorrectly marked as occupied.
                 in_use[i] = true;
-
-                // CHANGE: Return the slot index instead of the object pointer.
                 return static_cast<Index>(i);
             }
         }
