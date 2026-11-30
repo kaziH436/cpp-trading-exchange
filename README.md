@@ -107,12 +107,82 @@ examples/    # standalone benchmarks and demos
 | **Memory** | Reserved up front: 2 heaps x `poolCapacity` entries x 16 bytes. For a 100,000-order pool that is about 3.2 MB, of which only the `L` used entries hold prices | Allocated up front: `T` slots x 8 bytes (`head` and `tail`). For a 10,000-tick window that is about 80 KB |
 | **Operations implemented** | add, cancel, update, disconnect, self-trade prevention | add, cancel, modify (quantity and price) |
 
-# system design
+# System design
+
+## Components
+
+```mermaid
+flowchart LR
+    Caller["Caller (tests, gateway)"]
+
+    subgraph OB["OrderBook (order_book.h)"]
+        LAD["ladder_: vector of PriceLevel (head, tail), one slot per tick"]
+        BEST["bestBidIdx_ and bestAskIdx_: cached best slots"]
+        IDM["orderIdToIndex_: hash map, order ID to pool index"]
+    end
+
+    subgraph POOL["MemPool of Order (mem_pool.h)"]
+        SL["slots: vector of raw Order storage"]
+        TR["tracking: vector, kOccupied or next free slot"]
+        FH["free_head: first free slot"]
+    end
+
+    Caller -->|"add, cancel, modify"| OB
+    BEST -->|"slot number"| LAD
+    LAD -->|"head and tail pool indices"| SL
+    IDM -->|"pool index"| SL
+    OB -->|"allocate, get, deallocate"| POOL
+    TR --- FH
+```
+
+| Component | Role |
+|---|---|
+| `ladder_` | One slot per tick. A slot holds the two ends (`head`, `tail`) of the FIFO list of orders at that price. One ladder serves both sides |
+| `bestBidIdx_`, `bestAskIdx_` | Cached slot numbers of the best bid and best ask. `kNoLevel` means that side is empty |
+| `orderIdToIndex_` | Maps an order ID to its pool index, so `cancel` and `modify` jump straight to the order |
+| `MemPool` | Owns every `Order`. The book stores 4-byte pool indices instead of pointers |
+
+
+### Ladder example
+
+Window 98 to 105, tick 1, so 8 slots. Sell orders A then B rest at 100, sell order C at 102, buy order D at 99. Pool positions: A = 0, B = 1, C = 2, D = 3.
+
+```mermaid
+flowchart LR
+    BB["bestBidIdx_ = 1"]
+    BA["bestAskIdx_ = 2"]
+
+    subgraph LAD["ladder_ (slot = price - 98)"]
+        S0["slot 0, price 98: empty"]
+        S1["slot 1, price 99: head 3, tail 3"]
+        S2["slot 2, price 100: head 0, tail 1"]
+        S3["slot 3, price 101: empty"]
+        S4["slot 4, price 102: head 2, tail 2"]
+        S5["slots 5 to 7, prices 103 to 105: empty"]
+    end
+
+    subgraph POOL["Orders in the pool (linked by prev and next)"]
+        D["pool 3: order D, buy 99"]
+        A["pool 0: order A, sell 100"]
+        B["pool 1: order B, sell 100"]
+        C["pool 2: order C, sell 102"]
+    end
+
+    BB --> S1
+    BA --> S2
+    S1 --> D
+    S2 -->|"head"| A
+    S2 -->|"tail"| B
+    S4 --> C
+    A -->|"next"| B
+    B -->|"prev"| A
+```
+
+Time priority comes from the list: A is oldest at 100, so it trades first. A new order at 100 is linked after B, and the slot's `tail` moves to it.
 
 # benchmark results between different data structures 
-  # Takeaway for the best data structure
+
 
 ## limitations
 - self-trade prevention not implemented
 - multithreading
-- 
