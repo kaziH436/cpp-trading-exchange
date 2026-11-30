@@ -78,11 +78,11 @@ examples/    # standalone benchmarks and demos
 
 # MemPool optimization 
 
-| | **Initial: `slots` + `in_use` flags** | **Optimized: `slots` + tracking vector + `free_head`** |
+| | **Initial: `slots` + `in_use` flags** | **Optimized: `slots` + trackingFreeSlot vector + `first_free_slot`** |
 |---|---|---|
-| **Data structure** | `vector<Slot>` for the orders and `vector<bool>` with one free/used flag per slot | `vector<Slot>` for the orders, `vector<uint32_t>` holding a marker or a link per slot, and one integer, `free_head` |
-| **How a free slot is found** | Scan the flags from slot 0 until one says free | `free_head` already holds the first free slot |
-| **`allocate`** (used by `add`) | **O(n)**: the scan grows as the pool fills | **O(1)**: read `free_head`, move it to the next free slot |
+| **Data structure** | `vector<Slot>` for the orders and `vector<bool>` with one free/used flag per slot | `vector<Slot>` for the orders, `vector<uint32_t>` holding a marker or a link per slot, and one integer, `first_free_slot` |
+| **How a free slot is found** | Scan the flags from slot 0 until one says free | `first_free_slot` already holds the first free slot |
+| **`allocate`** (used by `add`) | **O(n)**: the scan grows as the pool fills | **O(1)**: read `first_free_slot`, move it to the next free slot |
 | **`get`** and **`get` (const)** | O(1) | O(1) |
 | **`deallocate`** (used by `cancel`) | O(1) | O(1): put the freed slot at the front of the chain |
 
