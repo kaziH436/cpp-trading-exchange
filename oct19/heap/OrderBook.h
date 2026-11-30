@@ -10,12 +10,6 @@
 //   order at an existing price : O(L) scan + O(1) append
 //   cancel that empties a price : O(L) scan + O(L) rebuild (make_heap)
 // L = number of distinct prices on that side.
-//
-// Features added on top of the basic book:
-//   update(orderId, newQuantity)  down-size keeps the queue spot, up-size goes to the back
-//   disconnect(clientId)          cancel every order (resting and held) a client owns and remove from order ID hastable and mem pool?
-//   self-trade prevention         decrement-and-cancel, see matchOne()
-
 #include "../../oct12/mem_pool.h"
 #include "../order.h"
 

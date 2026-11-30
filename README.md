@@ -87,10 +87,25 @@ examples/    # standalone benchmarks and demos
 | **`deallocate`** (used by `cancel`) | O(1) | O(1): put the freed slot at the front of the chain |
 
 
-# OrderBook optimzation 
-- implementation: data structure/ago
-each operation and its complexity 
-- picked what and why
+# OrderBook optimization 
+
+`L` = number of distinct prices on one side of the book (heap version).
+`T` = number of ticks in the price window (ladder version).
+
+| | **Heap: max heap for bids, min heap for asks** (`OrderBookHeap`) | **Optimized: tick-indexed vector (ladder)** (`OrderBook`) |
+|---|---|---|
+| **Data structure** | One binary heap per side (a `vector` kept as a heap), one entry per price: `{price, head, tail}`. `head` and `tail` are pool indices of the oldest and newest order at that price, which form a doubly linked list. Finding a price is a linear scan (no price hash table) | One flat `vector` of price levels shared by both sides, slot = `(price - minPrice) / tickSize`. Each slot holds `{head, tail}` of the same doubly linked list. Cached `bestBid` and `bestAsk` indices |
+| **Order storage and cancel lookup** | Memory pool plus a hash map from order ID to pool index | Same |
+| **Time priority** | Doubly linked list at each price (first in, first out) | Same |
+| **Best price / best order** | O(1) (top of the heap) | O(1) (cached best index) |
+| **Order at a new price** | **O(L)** scan to check the price is not already there, then O(log L) heap push | **O(1)**: index by arithmetic, link at the tail, update the best index with one compare |
+| **Order at an existing price** | **O(L)** scan to find the price, then O(1) append | **O(1)**: index by arithmetic, link at the tail |
+| **Remove an emptied best price (after a fill)** | O(log L) heap pop | Step the best index to the next non-empty slot: amortized cheap, worst case O(T) |
+| **Cancel that leaves the price non-empty** | **O(L)**: a scan finds the price's heap entry, then O(1) unlink | **O(1)**: index by arithmetic, O(1) unlink |
+| **Cancel that empties a price** | **O(L)** scan plus **O(L)** heap rebuild (`make_heap`) | O(1) unlink. If it was the best price, step the best index to the next non-empty slot: amortized cheap, worst case O(T) |
+| **Price range** | Any price | Fixed window set at construction. Prices outside it, or off a tick, are rejected (`PriceOutOfRange`) |
+| **Memory** | Reserved up front: 2 heaps x `poolCapacity` entries x 16 bytes. For a 100,000-order pool that is about 3.2 MB, of which only the `L` used entries hold prices | Allocated up front: `T` slots x 8 bytes (`head` and `tail`). For a 10,000-tick window that is about 80 KB |
+| **Operations implemented** | add, cancel, update, disconnect, self-trade prevention | add, cancel, modify (quantity and price) |
 
 # system design
 
