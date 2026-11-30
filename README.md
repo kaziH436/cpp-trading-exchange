@@ -26,12 +26,78 @@ examples/    # standalone benchmarks and demos
 - cpp: goes through the logic of different operations like adding order 
 - h files is an interface 
 
-limitations for market order (edge cases)
-- when the opposite side is empty and part of a market order is still unfilled, what should happen to that remainder since there isn't a price?
-  - cancelling the order 
+# Tick Vector Implementation
 
+## 1. Data Structure
+- **Tick Vector:** A vector where each index represents a price level.
+  - Index = `(price - minPrice) / tickSize`
+  - Each index points to a linked list of orders at that price.
+- **Linked List (FIFO):**
+  - Orders at the same price are maintained in FIFO order to enforce time priority.
+  - Each order contains a quantity.
+
+## 2. Adding an Order
+- Calculate the vector index based on the order's price.
+- Locate the corresponding linked list.
+- Append the order to the end of the linked list to maintain FIFO time priority.
+
+## 3. Matching Orders
+- Maintain two pointers to start the search:
+  - **Best Ask Pointer:** Points to the lowest available ask price.
+  - **Best Bid Pointer:** Points to the highest available bid price.
+- Match orders based on price priority and FIFO time priority.
+- If an order is partially filled, update its quantity to the remaining quantity.
+
+## 4. Canceling an Order
+- Maintain a hashmap where:
+  - **Key:** Order ID
+  - **Value:** Order (reference/pointer to the order)
+- When an order is canceled:
+  1. Find the order using its ID in the hashmap.
+  2. Remove the order from the corresponding linked list.
+  3. Remove the order from the hashmap.
+  4. Release the order's memory back to the memory pool.
+
+## 5. Modifying an Order
+- Use the hashmap to locate the order by its ID.
+- Apply the requested modification to the order in the linked list.
+
+### Modification Rules
+- **Increase Quantity:** Move the entire order to the back of the linked list to reset its time priority.
+- **Decrease Quantity:** Keep the order in its current position in the linked list.
+- **Increase Price:** Move the order to the linked list at its new price level.
+- **Decrease Price:** Move the order to the linked list at its new price level.
+
+## 6. Memory Management
+- Orders are allocated from the memory pool.
+- The hashmap and linked lists maintain references to orders stored in the memory pool.
+
+## 7. Order Types
+- Supports both **Limit Orders** and **Market Orders**.
+
+
+# MemPool optimization 
+
+| | **Initial: `slots` + `in_use` flags** | **Optimized: `slots` + tracking vector + `free_head`** |
+|---|---|---|
+| **Data structure** | `vector<Slot>` for the orders and `vector<bool>` with one free/used flag per slot | `vector<Slot>` for the orders, `vector<uint32_t>` holding a marker or a link per slot, and one integer, `free_head` |
+| **How a free slot is found** | Scan the flags from slot 0 until one says free | `free_head` already holds the first free slot |
+| **`allocate`** (used by `add`) | **O(n)**: the scan grows as the pool fills | **O(1)**: read `free_head`, move it to the next free slot |
+| **`get`** and **`get` (const)** | O(1) | O(1) |
+| **`deallocate`** (used by `cancel`) | O(1) | O(1): put the freed slot at the front of the chain |
+
+
+# OrderBook optimzation 
+- implementation: data structure/ago
+each operation and its complexity 
+- picked what and why
 
 # system design
-# go over the code functions in tick_order, test.cpp, mem_pool.h
-# benchmark results between different data structures so 1. different operations per data structures and 2. different workloads
+
+# benchmark results between different data structures 
   # Takeaway for the best data structure
+
+## limitations
+- self-trade prevention not implemented
+- multithreading
+- 

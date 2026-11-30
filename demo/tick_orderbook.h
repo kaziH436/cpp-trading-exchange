@@ -2,7 +2,7 @@
 
 #include "mem_pool.h"
 #include "order.h"
-
+#include <cmath>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -16,20 +16,6 @@
 #include <utility>
 #include <vector>
 using namespace std; 
-
-// index is the vector [ (max - min) / tick]: price
-// the index points to a linked list: orders are based on a fifo for the same price so time priority,the orders will have quantity 
-// add an order: index into the price, put it into the linked list based on time priority (hence at the end of the linked list)
-// to match: have a bestask ptr and have a bestbidptr to start the search
-// if there is a remain, make the new quantity be the remainder
-// canceling: have a hashmap that has order ids as key and value is the order. remove that from the hashmap if there is a cancellation and from the linked list and mempool
-// modification: have a hashmap that has order ids as key and value is the order. make the requested moficiation in the linked list    
-    // increase the quantity: appends the whole order id to the back 
-    // decrease the quantity: stays order id where it is 
-    // increase the price: finding a new slot 
-    // decrease the price: finding a new slot 
-// orders are coming in from the mempool
-// works for both limit and market orders 
 
 class OrderBook {
 public:
@@ -54,20 +40,12 @@ public:
         FilledCompletely,  
         NotFound,          
         InvalidQuantity,   
-        PriceOutOfRange // icnlude the if statement
+        PriceOutOfRange 
     };
 
 
-    explicit OrderBook(string_view ticker,
-                       size_t poolCapacity,
-                       Price minPrice,
-                       Price maxPrice,
-                       Price tickSize)
-        : ticker_(ticker),
-          pool_(poolCapacity),
-          minPrice_(minPrice),
-          tickSize_(tickSize),
-          ladder_(tickCount(minPrice, maxPrice, tickSize)) {
+    explicit OrderBook(string_view ticker, size_t poolCapacity, Price minPrice, Price maxPrice, Price tickSize, int decimals=2): 
+        ticker_(ticker), pool_(poolCapacity), scale_(pow10(decimals)), minPrice_(minPrice), maxPrice_(maxPrice),tickSize_(tickSize),ladder_(tickCount(minPrice, maxPrice, tickSize)) {
         orderIdToIndex_.reserve(poolCapacity);
     };
 
@@ -91,6 +69,18 @@ public:
         }
         return indexToPrice(bestAskIdx_);
     }
+
+    // 80.1 -> 8010 (with decimals = 2).
+    Price decToInt(double price) const {                            
+        return llround(price * scale_);                                                                                                    
+    }                                                              
+
+    // 8010 -> 80.1
+    double InttoDouble(Price ticks) const {                           
+        return ticks / scale_;   
+    }           
+    
+    
 
     SubmitResult add(Order incoming) {
         const OrderId id = incoming.orderId;
@@ -171,24 +161,22 @@ public:
         if (newPrice == order.price) {
 
             // Quantity increased: lose time priority
-            if (newQuantity > order.size &&
-                ladder_[oldLevel].tail != orderIndex) {
-
+            if (newQuantity > order.size && ladder_[oldLevel].tail != orderIndex) {
                 unlink(oldLevel, orderIndex, side);
-                order.size(newQuantity);
+                order.size=newQuantity;
                 linkAtTail(oldLevel, orderIndex, side);
 
             } else {
                 // Quantity decreased or order is already at the tail
-                order.size(newQuantity);
+                order.size=newQuantity;
             }
             return ModifyStatus::Modified;
         } else {
         // New price: take it out of the old slot then treat it like an incoming order at the new price
             unlink(oldLevel, orderIndex, side);
             orderIdToIndex_.erase(pool_idx);
-            if (newQuantity ! = order.size) {
-                order.size = newQuantity
+            if (newQuantity != order.size) {
+                order.size = newQuantity;
             }
             order.price = newPrice;
             order.prev = kNullIndex;
@@ -211,37 +199,40 @@ private:
         uint32_t tail = kNullIndex;
     };
 
+    static Price pow10(int decimals) {                             
+        Price result = 1;                                          
+        for (int i = 0; i < decimals; ++i) {                       
+            result *= 10;                                          
+        }                                                          
+        return result;                                             
+    }
+                                                                  
     // set default to max possible value
-    static constexpr uint32_t NotFound = numeric_limits<uint32_t>::max();
+    static constexpr uint32_t NotFound = numeric_limits<uint32_t>::max(); // shared across objects in same class
 
     static size_t tickCount(Price minPrice, Price maxPrice, Price tickSize) {
-        const auto lo = static_cast<int64_t>(minPrice);
-        const auto hi = static_cast<int64_t>(maxPrice);
-        const auto tick = static_cast<int64_t>(tickSize);
-        const int64_t count = (hi - lo) / tick + 1;
+        const auto lo = minPrice;
+        const auto hi = maxPrice;
+        const auto tick = tickSize;
+        const int64_t count = (hi - lo) / tick + 1; // no. of slots
         return static_cast<size_t>(count);
     }
 
-    // True if price is inside the ladder and exactly on a tick boundary.
     bool onLadder(Price price) const {
-        const int64_t offset =
-            static_cast<int64_t>(price) - static_cast<int64_t>(minPrice_);
-        const auto tick = static_cast<int64_t>(tickSize_);
-        if (offset < 0 || offset % tick != 0) {
+        if (price < minPrice_ || price > maxPrice_) {
             return false;
         }
-        return static_cast<size_t>(offset / tick) < ladder_.size();
+        return (price - minPrice_) % tickSize_ == 0;
     }
 
     // 
     uint32_t priceToIndex(Price price) const {
-        const int64_t offset = static_cast<int64_t>(price) - static_cast<int64_t>(minPrice_);
-        return static_cast<uint32_t>(offset / static_cast<int64_t>(tickSize_));
+        const int64_t offset = price - minPrice_;
+        return static_cast<uint32_t>(offset / tickSize_);
     }
 
     Price indexToPrice(uint32_t index) const {
-        return static_cast<Price>(static_cast<int64_t>(minPrice_) + static_cast<int64_t>(index) *
-                                      static_cast<int64_t>(tickSize_));
+        return static_cast<Price>(minPrice_ + index * tickSize_);
     }
 
     static bool priceAllowsTrade(const Order& incoming, Price bestOppositePrice) {
@@ -320,8 +311,7 @@ private:
 
     bool matchOne(uint32_t incomingIndex) {
         Order& incoming = pool_.get(incomingIndex);
-        const uint32_t bestIndex =
-            (incoming.side == Side::Buy) ? bestAskIdx_ : bestBidIdx_;
+        const uint32_t bestIndex = (incoming.side == Side::Buy) ? bestAskIdx_ : bestBidIdx_;
         if (bestIndex == NotFound) {
             return false;
         }
@@ -341,10 +331,10 @@ private:
             throw logic_error("Cannot match an order with zero quantity");
         }
 
-        incoming.fill(tradedQuantity);
-        resting.fill(tradedQuantity);
+        incoming.size -= tradedQuantity;
+        resting.size-=tradedQuantity;
 
-        if (resting.isFilled()) {
+        if (resting.size==0) {
             popFilledHead(bestIndex, restingIndex);
         }
         // If the resting order is only partially filled, it remains at the head.
@@ -432,46 +422,11 @@ private:
         }
     }
 
-    void writeLevel(ostringstream& out, uint32_t levelIndex) const {
-        out << "  Price " << indexToPrice(levelIndex) << ":\n";
-
-        uint32_t currentIndex = ladder_[levelIndex].head;
-        while (currentIndex != kNullIndex) {
-            const Order& order = pool_.get(currentIndex);
-            out << "    " << order.toString() << '\n';
-            currentIndex = order.next;
-        }
-    }
-
-    // Walks down from the best bid; every non-empty slot on the way is a bid.
-    void writeBuys(ostringstream& out) const {
-        if (bestBidIdx_ == NotFound) {
-            return;
-        }
-        for (uint32_t i = bestBidIdx_ + 1; i > 0;) {
-            --i;
-            if (ladder_[i].head != kNullIndex) {
-                writeLevel(out, i);
-            }
-        }
-    }
-
-    // Walks up from the best ask; every non-empty slot on the way is an ask.
-    void writeSells(ostringstream& out) const {
-        if (bestAskIdx_ == NotFound) {
-            out << "  (empty)\n";
-            return;
-        }
-        for (size_t i = bestAskIdx_; i < ladder_.size(); ++i) {
-            if (ladder_[i].head != kNullIndex) {
-                writeLevel(out, static_cast<uint32_t>(i));
-            }
-        }
-    }
-
     string ticker_;
     MemPool<Order> pool_;
+    double scale_;
     Price minPrice_;
+    Price maxPrice_;
     Price tickSize_;
     //  every bid sits at or below bestBidIdx_, every ask at or above
     vector<PriceLevel> ladder_;
