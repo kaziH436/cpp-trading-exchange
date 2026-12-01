@@ -1,6 +1,6 @@
 #pragma once
 
-// heap only.
+// Heap-only order book.
 // Each side is a binary heap (std::vector managed with the std heap functions) with one
 // entry per price: {price, head, tail} where head/tail are the pool indices of the oldest and
 // newest order in that price's doubly linked list. Buys use a max heap, sells a min heap.
@@ -10,8 +10,12 @@
 //   order at an existing price : O(L) scan + O(1) append
 //   cancel that empties a price : O(L) scan + O(L) rebuild (make_heap)
 // L = number of distinct prices on that side.
-#include "../../oct12/mem_pool.h"
-#include "../order.h"
+//
+// Same behavior as the tick ladder book (OrderBook in tick_orderbook.h): limit orders match
+// and rest, a market order's unfilled remainder is canceled, and the same MemPool and Order
+// are used. There is no price range or tick size: any positive price is accepted.
+#include "mem_pool.h"
+#include "order.h"
 
 #include <algorithm>
 #include <compare>
@@ -26,8 +30,6 @@
 #include <utility>
 #include <vector>
 
-// lazy canceling? seq numbering needed to understand ordering of order? 
-
 class OrderBookHeap {
 public:
     enum class SubmitStatus {
@@ -35,10 +37,7 @@ public:
         FilledCompletely,
         IgnoredWrongTicker,
         PoolFull,
-        MarketRemainderHeld,
-        // Self-trade prevention removed some or all of this incoming order and nothing
-        // is left of it (it neither rests nor is held).
-        CanceledBySelfTrade
+        MarketRemainderCanceled
     };
 
     struct SubmitResult {
@@ -47,18 +46,11 @@ public:
         Quantity remaining;
     };
 
-    enum class UpdateStatus {
-        Updated,          // includes "same quantity", which changes nothing
-        NotFound,         // not a resting order (unknown, filled, canceled, or a held market order)
-        InvalidQuantity   // a new quantity of 0 is rejected; use cancel() instead
-    };
-
     // One OrderBookHeap manages exactly one ticker.
     // poolCapacity is fixed for the lifetime of this book.
     explicit OrderBookHeap(std::string_view ticker, std::size_t poolCapacity)
         : ticker_(validatedTicker(ticker)), pool_(poolCapacity) {
         orderIdToIndex_.reserve(poolCapacity);
-        heldMarketOrderIndices_.reserve(poolCapacity);
         // Every price holds at least one pooled order, so a side never has more
         // prices than the pool has slots. Reserving once means the heaps never reallocate.
         buys_.reserve(poolCapacity);
@@ -73,10 +65,6 @@ public:
 
     std::size_t restingOrderCount() const noexcept {
         return orderIdToIndex_.size();
-    }
-
-    std::size_t heldMarketRemainderCount() const noexcept {
-        return heldMarketOrderIndices_.size();
     }
 
     // Best resting price on each side, or nullopt when that side is empty.
@@ -95,10 +83,10 @@ public:
     // rests any unfilled limit-order quantity. Wrong-ticker orders are ignored.
     SubmitResult submitOrder(Order incoming) {
         const OrderId id = incoming.orderId;
-        const Quantity submittedRemaining = incoming.remaining;
+        const Quantity submittedSize = incoming.size;
 
         if (incoming.tickerView() != std::string_view(ticker_)) {
-            return {SubmitStatus::IgnoredWrongTicker, id, submittedRemaining};
+            return {SubmitStatus::IgnoredWrongTicker, id, submittedSize};
         }
 
         // The caller is responsible for ensuring order IDs are globally unique.
@@ -109,32 +97,26 @@ public:
 
         const auto incomingIndex = pool_.allocate(std::move(incoming));
         if (incomingIndex == MemPool<Order>::kInvalidIndex) {
-            return {SubmitStatus::PoolFull, id, submittedRemaining};
+            return {SubmitStatus::PoolFull, id, submittedSize};
         }
 
-        const Quantity selfTradeCanceled = match(incomingIndex);
+        match(incomingIndex);
 
         Order& processed = pool_.get(incomingIndex);
-        if (processed.remaining == 0) {
-            const Quantity remaining = processed.remaining;
+        const Quantity remaining = processed.size;
+        if (remaining == 0) {
             pool_.deallocate(incomingIndex);
-            // If self-trade prevention removed any part of this order, report that.
-            // Otherwise every share traded, so it was filled completely.
-            return {selfTradeCanceled > 0 ? SubmitStatus::CanceledBySelfTrade
-                                          : SubmitStatus::FilledCompletely,
-                    id, remaining};
+            return {SubmitStatus::FilledCompletely, id, remaining};
         }
 
         if (processed.type == OrderType::Limit) {
-            const Quantity remaining = processed.remaining;
             rest(incomingIndex);
             return {SubmitStatus::RestingInBook, id, remaining};
         }
 
-        // ON HOLD, as requested: keep the unfilled market order outside the book.
-        const Quantity remaining = processed.remaining;
-        heldMarketOrderIndices_.push_back(incomingIndex);
-        return {SubmitStatus::MarketRemainderHeld, id, remaining};
+        // A market order has no price to rest at: cancel the leftover and free its slot.
+        pool_.deallocate(incomingIndex);
+        return {SubmitStatus::MarketRemainderCanceled, id, remaining};
     }
 
     // Returns true if a resting order was canceled; false if its ID is not active
@@ -159,77 +141,6 @@ public:
         orderIdToIndex_.erase(idIt);
         pool_.deallocate(index);
         return true;
-    }
-
-    // Changes the REMAINING quantity of a resting order to newQuantity.
-    //
-    // Example queue at price 100, oldest first: A(10) B(5) C(8)
-    //   update(A, 6)  down-size: A keeps the front of the line, nothing moves.
-    //   update(B, 9)  up-size:   B loses its spot and goes to the back: A C B.
-    // Why: if up-sizing kept the spot, someone could rest a tiny order early, hold the
-    // front of the line, then inflate it and jump everyone who waited. A down-size gives
-    // up nothing, so it keeps its place.
-    //
-    // "Back of the line" means unlink the order and append it at the tail of its queue.
-    // It does NOT mean swapping with the last order: with A B C D, up-sizing B must give
-    // A C D B, but a swap would give A D C B and D would jump ahead of C.
-    //
-    // Same quantity: nothing changes, the order keeps its place (a no-op).
-    // Cost: O(1) to change the order, plus O(L) to find the price's heap entry on an
-    // up-size (a heap cannot search by price). A down-size never touches the heap.
-    UpdateStatus update(OrderId orderId, Quantity newQuantity) {
-        if (newQuantity == 0) {
-            return UpdateStatus::InvalidQuantity;
-        }
-
-        const auto idIt = orderIdToIndex_.find(orderId);
-        if (idIt == orderIdToIndex_.end()) {
-            return UpdateStatus::NotFound;
-        }
-
-        const std::uint32_t index = idIt->second;
-        Order& order = pool_.get(index);
-        if (newQuantity == order.remaining) {
-            return UpdateStatus::Updated;
-        }
-
-        const bool upsize = newQuantity > order.remaining;
-        order.setRemaining(newQuantity);  // throws before changing anything if it overflows
-        if (upsize) {
-            if (order.side == Side::Buy) {
-                moveToBackOfQueue(buys_, order.price, index);
-            } else {
-                moveToBackOfQueue(sells_, order.price, index);
-            }
-        }
-        return UpdateStatus::Updated;
-    }
-
-    // Cancels every order the client owns: resting orders and held market remainders.
-    // Returns how many orders were removed. It does not block the client from
-    // submitting new orders afterwards (no connection state is kept).
-    //
-    // Resting orders are found by walking every price's queue, O(n) in total, instead of
-    // scanning the order-ID table. Reason: in this heap-only book each order found via the
-    // ID table would still need an O(L) search for its price entry, which makes the whole
-    // thing O(n + k*L) for k orders. Walking the queues already holds the entry.
-    // Held market orders are NOT in any queue and are never freed by matching or cancel(),
-    // so they get their own pass here to give their pool slots back.
-    std::size_t disconnect(ClientId clientId) {
-        std::size_t removed = removeClientOrders(buys_, BuyCompare{}, clientId);
-        removed += removeClientOrders(sells_, SellCompare{}, clientId);
-
-        std::size_t kept = 0;
-        for (const std::uint32_t index : heldMarketOrderIndices_) {
-            if (pool_.get(index).clientId == clientId) {
-                pool_.deallocate(index);
-                ++removed;
-            } else {
-                heldMarketOrderIndices_[kept++] = index;
-            }
-        }
-        heldMarketOrderIndices_.resize(kept);
-        return removed;
     }
 
 private:
@@ -270,28 +181,23 @@ private:
                             [price](const PriceLevel& level) { return level.price == price; });
     }
 
-    // Matches the incoming order against the book. Returns how many shares of the
-    // incoming order were removed by self-trade prevention (0 if none).
-    Quantity match(std::uint32_t incomingIndex) {
-        Quantity selfTradeCanceled = 0;
-        while (pool_.get(incomingIndex).remaining > 0) {
+    // Matches the incoming order against the book until it is filled or nothing eligible is left.
+    void match(std::uint32_t incomingIndex) {
+        while (pool_.get(incomingIndex).size > 0) {
             const Side incomingSide = pool_.get(incomingIndex).side;
-            const bool traded =
-                (incomingSide == Side::Buy)
-                    ? matchOne(incomingIndex, sells_, SellCompare{}, selfTradeCanceled)
-                    : matchOne(incomingIndex, buys_, BuyCompare{}, selfTradeCanceled);
+            const bool traded = (incomingSide == Side::Buy)
+                                    ? matchOne(incomingIndex, sells_, SellCompare{})
+                                    : matchOne(incomingIndex, buys_, BuyCompare{});
             if (!traded) {
                 break;
             }
         }
-        return selfTradeCanceled;
     }
 
     // Attempts one trade against the best price (top of the opposite heap).
     // Returns false if that side is empty or the best price is not eligible.
     template <typename Compare>
-    bool matchOne(std::uint32_t incomingIndex, LevelHeap& opposite, Compare comp,
-                  Quantity& selfTradeCanceled) {
+    bool matchOne(std::uint32_t incomingIndex, LevelHeap& opposite, Compare comp) {
         if (opposite.empty()) {
             return false;
         }
@@ -308,50 +214,15 @@ private:
         }
 
         Order& resting = pool_.get(restingIndex);
-
-        // SELF-TRADE PREVENTION, decrement-and-cancel. The two orders belong to the same
-        // client, so they must never trade with each other. Instead the OVERLAP, the
-        // smaller of the two quantities, is removed from BOTH orders. No trade happens.
-        //
-        // Example: client 1 has a resting sell of 10 and sends a buy of 4 at a crossing price.
-        //   overlap = 4 -> the buy has 0 left and is gone, the sell keeps 6 in its same spot.
-        // Example: client 1 has a resting sell of 4 and sends a buy of 10.
-        //   overlap = 4 -> the sell is gone, the buy keeps 6 and carries on matching the NEXT
-        //   order in line (which may be another client's, and may even be the client's own
-        //   again, in which case this rule runs again).
-        //
-        // Price-time priority is kept: the incoming order meets the queue strictly front to
-        // back. It never skips its own order to reach someone behind it, and it never looks
-        // past the best price while a better-priority order is still there. Because the
-        // overlap is removed, no crossed book (bid >= ask) is ever left resting.
-        //
-        // This only runs where a trade WOULD have happened (the price check above passed).
-        // Removing shares this way is not a fill: setRemaining() keeps filled() honest.
-        if (resting.clientId == incoming.clientId) {
-            const Quantity overlap = std::min(incoming.remaining, resting.remaining);
-            if (overlap == 0) {
-                throw std::logic_error("Cannot match an order with zero remaining quantity");
-            }
-            incoming.setRemaining(incoming.remaining - overlap);
-            resting.setRemaining(resting.remaining - overlap);
-            selfTradeCanceled += overlap;
-            if (resting.remaining == 0) {
-                // Same removal as a fully filled head: pop it from its queue (and the heap
-                // if its price is now empty), erase its ID, free its pool slot.
-                removeFilledHead(opposite, comp, restingIndex);
-            }
-            return true;
-        }
-
-        const Quantity tradedQuantity = std::min(incoming.remaining, resting.remaining);
+        const Quantity tradedQuantity = std::min(incoming.size, resting.size);
         if (tradedQuantity == 0) {
-            throw std::logic_error("Cannot match an order with zero remaining quantity");
+            throw std::logic_error("Cannot match an order with zero quantity");
         }
 
-        incoming.fill(tradedQuantity);
-        resting.fill(tradedQuantity);
+        incoming.size -= tradedQuantity;
+        resting.size -= tradedQuantity;
 
-        if (resting.isFilled()) {
+        if (resting.size == 0) {
             removeFilledHead(opposite, comp, restingIndex);
         }
         // If the resting order is only partially filled, it remains at the head.
@@ -442,58 +313,6 @@ private:
         }
     }
 
-    // Used by update() on an up-size: moves the order to the tail of its price's queue.
-    void moveToBackOfQueue(LevelHeap& heap, Price price, std::uint32_t orderIndex) {
-        Order& order = pool_.get(orderIndex);
-        if (order.next == kNullIndex) {
-            return;  // already last in line (this includes being the only order at its price)
-        }
-
-        const auto levelIt = findLevel(heap, price);  // O(L): a heap cannot search by price
-        if (levelIt == heap.end()) {
-            throw std::logic_error("Active order refers to a missing price level");
-        }
-
-        PriceLevel& level = *levelIt;
-        unlinkFromQueue(level, order);  // not the tail, so level.tail is unchanged
-        order.prev = level.tail;
-        order.next = kNullIndex;
-        pool_.get(level.tail).next = orderIndex;
-        level.tail = orderIndex;
-    }
-
-    // Used by disconnect(): removes every order of one client from one side of the book.
-    // Walks each price's queue (grabbing the next link before removing the current order),
-    // then drops the prices that ended up empty and rebuilds the heap ONCE, O(L), instead
-    // of once per emptied price.
-    template <typename Compare>
-    std::size_t removeClientOrders(LevelHeap& heap, Compare comp, ClientId clientId) {
-        std::size_t removed = 0;
-        for (PriceLevel& level : heap) {
-            std::uint32_t index = level.head;
-            while (index != kNullIndex) {
-                Order& order = pool_.get(index);
-                const std::uint32_t nextIndex = order.next;
-                if (order.clientId == clientId) {
-                    unlinkFromQueue(level, order);
-                    orderIdToIndex_.erase(order.orderId);
-                    pool_.deallocate(index);
-                    ++removed;
-                }
-                index = nextIndex;
-            }
-        }
-
-        const auto firstEmpty = std::remove_if(
-            heap.begin(), heap.end(),
-            [](const PriceLevel& level) { return level.head == kNullIndex; });
-        if (firstEmpty != heap.end()) {
-            heap.erase(firstEmpty, heap.end());
-            std::make_heap(heap.begin(), heap.end(), comp);
-        }
-        return removed;
-    }
-
     template <typename Compare>
     void unlinkOrder(LevelHeap& heap, Compare comp, Price price, std::uint32_t orderIndex) {
         const auto levelIt = findLevel(heap, price);
@@ -518,5 +337,4 @@ private:
     LevelHeap buys_;
     LevelHeap sells_;
     std::unordered_map<OrderId, std::uint32_t> orderIdToIndex_;
-    std::vector<std::uint32_t> heldMarketOrderIndices_;
 };

@@ -13,7 +13,7 @@ bazel test //...    # run all tests
 
 See [BAZEL_BUILD.md](BAZEL_BUILD.md) for full build instructions, available targets, and compiler flags.
 
-## Project layout, fix it based on the real structure
+## Project layout
 
 ```
 common/      # shared low-latency utilities (lock-free queue, memory pool, logging)
@@ -89,23 +89,17 @@ examples/    # standalone benchmarks and demos
 
 # OrderBook optimization 
 
-`L` = number of distinct prices on one side of the book (heap version).
-`T` = number of ticks in the price window (ladder version).
-
 | | **Heap: max heap for bids, min heap for asks** (`OrderBookHeap`) | **Optimized: tick-indexed vector (ladder)** (`OrderBook`) |
 |---|---|---|
-| **Data structure** | One binary heap per side (a `vector` kept as a heap), one entry per price: `{price, head, tail}`. `head` and `tail` are pool indices of the oldest and newest order at that price, which form a doubly linked list. Finding a price is a linear scan (no price hash table) | One flat `vector` of price levels shared by both sides, slot = `(price - minPrice) / tickSize`. Each slot holds `{head, tail}` of the same doubly linked list. Cached `bestBid` and `bestAsk` indices |
-| **Order storage and cancel lookup** | Memory pool plus a hash map from order ID to pool index | Same |
-| **Time priority** | Doubly linked list at each price (first in, first out) | Same |
-| **Best price / best order** | O(1) (top of the heap) | O(1) (cached best index) |
-| **Order at a new price** | **O(L)** scan to check the price is not already there, then O(log L) heap push | **O(1)**: index by arithmetic, link at the tail, update the best index with one compare |
-| **Order at an existing price** | **O(L)** scan to find the price, then O(1) append | **O(1)**: index by arithmetic, link at the tail |
+| **Data structure** | One binary heap per side. `head` and `tail` are pool indices of the oldest and newest order at that price, which form a doubly linked list. Finding a price is a linear scan (no price hash table) | One `vector` of price levels shared by both sides, slot = `(price - minPrice) / tickSize`. Each slot holds `{head, tail}` of the same doubly linked list. Cached `bestBid` and `bestAsk` indices |
+| **How orders are stored** | Memory pool plus a hash map from order ID to pool index | Same |
+| **best order** | O(1) (top of the heap) | O(1) (cached best index) |
+| **Modify order increasing the price** | **O(L)** scan to check the price, then O(log L) heap push | **O(1)**: index by arithmetic, link at the tail, update the best index with one compare |
 | **Remove an emptied best price (after a fill)** | O(log L) heap pop | Step the best index to the next non-empty slot: amortized cheap, worst case O(T) |
-| **Cancel that leaves the price non-empty** | **O(L)**: a scan finds the price's heap entry, then O(1) unlink | **O(1)**: index by arithmetic, O(1) unlink |
-| **Cancel that empties a price** | **O(L)** scan plus **O(L)** heap rebuild (`make_heap`) | O(1) unlink. If it was the best price, step the best index to the next non-empty slot: amortized cheap, worst case O(T) |
-| **Price range** | Any price | Fixed window set at construction. Prices outside it, or off a tick, are rejected (`PriceOutOfRange`) |
-| **Memory** | Reserved up front: 2 heaps x `poolCapacity` entries x 16 bytes. For a 100,000-order pool that is about 3.2 MB, of which only the `L` used entries hold prices | Allocated up front: `T` slots x 8 bytes (`head` and `tail`). For a 10,000-tick window that is about 80 KB |
-| **Operations implemented** | add, cancel, update, disconnect, self-trade prevention | add, cancel, modify (quantity and price) |
+| **Cancellation that removes an order** | **O(L)**: a scan finds the price's heap entry, then O(1) unlink | **O(1)**: index by arithmetic, O(1) unlink |
+| **Cancellation that leaves a price with no orders** | **O(L)** scan plus **O(L)** heap rebuild (`make_heap`) | O(1) unlink. If it was the best price, step the best index to the next non-empty slot: amortized cheap, worst case O(T) |
+| **Price range** | Any price | Fixed window when build. Prices outside it, or off a tick, are rejected (`PriceOutOfRange`) |
+
 
 # System design
 
@@ -135,17 +129,7 @@ flowchart LR
     TR --- FH
 ```
 
-| Component | Role |
-|---|---|
-| `ladder_` | One slot per tick. A slot holds the two ends (`head`, `tail`) of the FIFO list of orders at that price. One ladder serves both sides |
-| `bestBidIdx_`, `bestAskIdx_` | Cached slot numbers of the best bid and best ask. `kNoLevel` means that side is empty |
-| `orderIdToIndex_` | Maps an order ID to its pool index, so `cancel` and `modify` jump straight to the order |
-| `MemPool` | Owns every `Order`. The book stores 4-byte pool indices instead of pointers |
-
-
 ### Ladder example
-
-Window 98 to 105, tick 1, so 8 slots. Sell orders A then B rest at 100, sell order C at 102, buy order D at 99. Pool positions: A = 0, B = 1, C = 2, D = 3.
 
 ```mermaid
 flowchart LR
@@ -180,7 +164,128 @@ flowchart LR
 
 Time priority comes from the list: A is oldest at 100, so it trades first. A new order at 100 is linked after B, and the slot's `tail` moves to it.
 
-# benchmark results between different data structures 
+
+# benchmark results between different order book data structures 
+# Order book benchmark: tick ladder vs heap
+
+Google Benchmark results for the two order book data structures. Both books use the same `Order` and the same `MemPool`.
+
+- **Tick ladder:** `OrderBook` in `tick_orderbook.h` (a vector of price slots, indexed by price).
+- **Heap:** `OrderBookHeap` in `heap_orderbook.h` (one binary heap per side, one entry per price).
+
+## How it was measured
+
+- Command: `./bench_orderbooks --benchmark_repetitions=5 --benchmark_report_aggregates_only=true`
+- Machine (from the benchmark header): a Mac with 10 cores, L1 data cache 64 KiB, L1 instruction cache 128 KiB, L2 4 MiB (as reported by the library). The header's "24 MHz" is the timer frequency the library reported, not the CPU speed, and it warned that it could not set thread affinity.
+- Each number is the **median of 5 repetitions** of `ns_per_op` (time for one operation). The relative spread (cv) across the repetitions was at most 3.2%, and below 2% for almost every row.
+- Price levels = the number of distinct prices (100, 1,000 or 10,000). Prices are integers 1 to L. In the add, match and cancel workloads every level of both sides holds at least one resting order, so each side has about L/2 levels.
+- Before benchmarking, `verify_books.cpp` sent identical random orders to both books and found no difference in results.
+
+| Workload | What is timed (per batch) |
+|---|---|
+| Add a resting order | 64 limit orders that rest without trading |
+| Add an order that matches | 64 buy orders that each fully match one resting sell |
+| Cancel | 64 random cancels |
+| Random mix | 10,000 operations: 55% limit orders, 10% market orders, 35% cancels |
+
+## Results
+
+### Add a resting order
+
+```mermaid
+xychart-beta
+    title "Add a resting order: ns per operation (lower is better)"
+    x-axis "price levels" ["100", "1,000", "10,000"]
+    y-axis "ns per operation" 0 --> 730
+    line [21.4, 21.7, 21.7]
+    line [29.0, 95.2, 659.8]
+```
+
+Lines, in the order they are listed in the chart source: **tick ladder** first, **heap** second. In the Mermaid chart the lower, flatter line is the tick ladder.
+
+| Price levels | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
+|---:|---:|---:|---:|
+| 100 | 21.4 | 29.0 | 1.4x |
+| 1,000 | 21.7 | 95.2 | 4.4x |
+| 10,000 | 21.7 | 659.8 | 30.5x |
+
+### Add an order that matches
+
+```mermaid
+xychart-beta
+    title "Add an order that matches: ns per operation (lower is better)"
+    x-axis "price levels" ["100", "1,000", "10,000"]
+    y-axis "ns per operation" 0 --> 40
+    line [21.9, 21.9, 21.9]
+    line [30.0, 30.8, 32.6]
+```
+
+Lines, in the order they are listed in the chart source: **tick ladder** first, **heap** second. In the Mermaid chart the lower, flatter line is the tick ladder.
+
+| Price levels | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
+|---:|---:|---:|---:|
+| 100 | 21.9 | 30.0 | 1.4x |
+| 1,000 | 21.9 | 30.8 | 1.4x |
+| 10,000 | 21.9 | 32.6 | 1.5x |
+
+### Cancel
+
+```mermaid
+xychart-beta
+    title "Cancel: ns per operation (lower is better)"
+    x-axis "price levels" ["100", "1,000", "10,000"]
+    y-axis "ns per operation" 0 --> 690
+    line [18.1, 15.7, 14.7]
+    line [32.9, 122.3, 623.9]
+```
+
+Lines, in the order they are listed in the chart source: **tick ladder** first, **heap** second. In the Mermaid chart the lower, flatter line is the tick ladder.
+
+| Price levels | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
+|---:|---:|---:|---:|
+| 100 | 18.1 | 32.9 | 1.8x |
+| 1,000 | 15.7 | 122.3 | 7.8x |
+| 10,000 | 14.7 | 623.9 | 42.6x |
+
+### Random mix
+
+```mermaid
+xychart-beta
+    title "Random mix: ns per operation (lower is better)"
+    x-axis "price levels" ["100", "1,000", "10,000"]
+    y-axis "ns per operation" 0 --> 180
+    line [15.1, 15.1, 15.2]
+    line [17.9, 34.2, 157.3]
+```
+
+Lines, in the order they are listed in the chart source: **tick ladder** first, **heap** second. In the Mermaid chart the lower, flatter line is the tick ladder.
+
+| Price levels | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
+|---:|---:|---:|---:|
+| 100 | 15.1 | 17.9 | 1.2x |
+| 1,000 | 15.1 | 34.2 | 2.3x |
+| 10,000 | 15.2 | 157.3 | 10.4x |
+
+## Summary at 10,000 price levels
+
+| Workload | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
+|---|---:|---:|---:|
+| Add a resting order | 21.7 | 659.8 | 30.5x |
+| Add an order that matches | 21.9 | 32.6 | 1.5x |
+| Cancel | 14.7 | 623.9 | 42.6x |
+| Random mix | 15.2 | 157.3 | 10.4x |
+
+## What the numbers show
+
+- **The tick ladder stays flat as the number of levels grows.** Its add, match and random-mix times are about the same at 100, 1,000 and 10,000 levels.
+- **The heap gets slower with more levels on add and cancel.** A heap cannot search by price, so every add and cancel scans the price entries on that side. Add goes from 29.0 to 659.8 ns and cancel from 32.9 to 623.9 ns between 100 and 10,000 levels.
+- **Matching is close.** Matching only touches the top of the heap, so the heap book stays within about 1.4x to 1.5x of the ladder even at 10,000 levels.
+
+## Limits of this benchmark
+
+- Every level in these workloads is occupied, so the heap holds about L/2 entries per side. A real book usually has fewer active levels, which would favor the heap.
+- The ladder's weak spot is not tested. When the best level empties, the ladder scans forward for the next occupied slot, and here the occupied levels are next to each other, so that scan is short. A sparse book with big gaps would cost the ladder more.
+- Tick cancel gets slightly faster as levels increase (18.1, 15.7, 14.7 ns). The code does the same work at every size, so I can't explain this from the algorithm. It is probably a memory or cache effect, and I haven't verified it.
 
 
 ## limitations
