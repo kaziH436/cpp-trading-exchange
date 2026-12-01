@@ -165,108 +165,16 @@ flowchart LR
 Time priority comes from the list: A is oldest at 100, so it trades first. A new order at 100 is linked after B, and the slot's `tail` moves to it.
 
 
-# benchmark results between different order book data structures 
 # Order book benchmark: tick ladder vs heap
 
-Google Benchmark results for the two order book data structures. Both books use the same `Order` and the same `MemPool`.
+Google Benchmark results for two order book data structures at 10,000 price levels. Both books use the same `Order` and the same `MemPool`.
 
-- **Tick ladder:** `OrderBook` in `tick_orderbook.h` (a vector of price slots, indexed by price).
-- **Heap:** `OrderBookHeap` in `heap_orderbook.h` (one binary heap per side, one entry per price).
 
-## How it was measured
+![Order book: cost per operation by workload](order_book_chart.png)
 
-- Command: `./bench_orderbooks --benchmark_repetitions=5 --benchmark_report_aggregates_only=true`
-- Machine (from the benchmark header): a Mac with 10 cores, L1 data cache 64 KiB, L1 instruction cache 128 KiB, L2 4 MiB (as reported by the library). The header's "24 MHz" is the timer frequency the library reported, not the CPU speed, and it warned that it could not set thread affinity.
-- Each number is the **median of 5 repetitions** of `ns_per_op` (time for one operation). The relative spread (cv) across the repetitions was at most 3.2%, and below 2% for almost every row.
-- Price levels = the number of distinct prices (100, 1,000 or 10,000). Prices are integers 1 to L. In the add, match and cancel workloads every level of both sides holds at least one resting order, so each side has about L/2 levels.
-- Before benchmarking, `verify_books.cpp` sent identical random orders to both books and found no difference in results.
+## Numbers behind the chart
 
-| Workload | What is timed (per batch) |
-|---|---|
-| Add a resting order | 64 limit orders that rest without trading |
-| Add an order that matches | 64 buy orders that each fully match one resting sell |
-| Cancel | 64 random cancels |
-| Random mix | 10,000 operations: 55% limit orders, 10% market orders, 35% cancels |
-
-## Results
-
-### Add a resting order
-
-```mermaid
-xychart-beta
-    title "Add a resting order: ns per operation (lower is better)"
-    x-axis "price levels" ["100", "1,000", "10,000"]
-    y-axis "ns per operation" 0 --> 730
-    line [21.4, 21.7, 21.7]
-    line [29.0, 95.2, 659.8]
-```
-
-Lines, in the order they are listed in the chart source: **tick ladder** first, **heap** second. In the Mermaid chart the lower, flatter line is the tick ladder.
-
-| Price levels | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
-|---:|---:|---:|---:|
-| 100 | 21.4 | 29.0 | 1.4x |
-| 1,000 | 21.7 | 95.2 | 4.4x |
-| 10,000 | 21.7 | 659.8 | 30.5x |
-
-### Add an order that matches
-
-```mermaid
-xychart-beta
-    title "Add an order that matches: ns per operation (lower is better)"
-    x-axis "price levels" ["100", "1,000", "10,000"]
-    y-axis "ns per operation" 0 --> 40
-    line [21.9, 21.9, 21.9]
-    line [30.0, 30.8, 32.6]
-```
-
-Lines, in the order they are listed in the chart source: **tick ladder** first, **heap** second. In the Mermaid chart the lower, flatter line is the tick ladder.
-
-| Price levels | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
-|---:|---:|---:|---:|
-| 100 | 21.9 | 30.0 | 1.4x |
-| 1,000 | 21.9 | 30.8 | 1.4x |
-| 10,000 | 21.9 | 32.6 | 1.5x |
-
-### Cancel
-
-```mermaid
-xychart-beta
-    title "Cancel: ns per operation (lower is better)"
-    x-axis "price levels" ["100", "1,000", "10,000"]
-    y-axis "ns per operation" 0 --> 690
-    line [18.1, 15.7, 14.7]
-    line [32.9, 122.3, 623.9]
-```
-
-Lines, in the order they are listed in the chart source: **tick ladder** first, **heap** second. In the Mermaid chart the lower, flatter line is the tick ladder.
-
-| Price levels | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
-|---:|---:|---:|---:|
-| 100 | 18.1 | 32.9 | 1.8x |
-| 1,000 | 15.7 | 122.3 | 7.8x |
-| 10,000 | 14.7 | 623.9 | 42.6x |
-
-### Random mix
-
-```mermaid
-xychart-beta
-    title "Random mix: ns per operation (lower is better)"
-    x-axis "price levels" ["100", "1,000", "10,000"]
-    y-axis "ns per operation" 0 --> 180
-    line [15.1, 15.1, 15.2]
-    line [17.9, 34.2, 157.3]
-```
-
-Lines, in the order they are listed in the chart source: **tick ladder** first, **heap** second. In the Mermaid chart the lower, flatter line is the tick ladder.
-
-| Price levels | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
-|---:|---:|---:|---:|
-| 100 | 15.1 | 17.9 | 1.2x |
-| 1,000 | 15.1 | 34.2 | 2.3x |
-| 10,000 | 15.2 | 157.3 | 10.4x |
-
-## Summary at 10,000 price levels
+Median `ns_per_op` of 5 repetitions at 10,000 price levels (lower is faster).
 
 | Workload | Tick ladder (ns/op) | Heap (ns/op) | Heap ÷ tick |
 |---|---:|---:|---:|
@@ -275,17 +183,28 @@ Lines, in the order they are listed in the chart source: **tick ladder** first, 
 | Cancel | 14.7 | 623.9 | 42.6x |
 | Random mix | 15.2 | 157.3 | 10.4x |
 
+## How it was measured
+
+- Command: `./bench_orderbooks --benchmark_repetitions=5 --benchmark_report_aggregates_only=true`
+- Prices are integers 1 to 10,000. In the add, match and cancel workloads every price level of both sides holds at least one resting order, so each side has about 5,000 levels.
+- Each timed batch contains only the operations. The book is put back to its starting state outside the timed section.
+
+| Workload | What is timed (per batch) |
+|---|---|
+| Add a resting order | 64 limit orders that rest without trading |
+| Add an order that matches | 64 buy orders that each fully match one resting sell |
+| Cancel | 64 random cancels |
+| Random mix | 10,000 operations: 55% limit orders, 10% market orders, 35% cancels |
+
+
 ## What the numbers show
 
-- **The tick ladder stays flat as the number of levels grows.** Its add, match and random-mix times are about the same at 100, 1,000 and 10,000 levels.
-- **The heap gets slower with more levels on add and cancel.** A heap cannot search by price, so every add and cancel scans the price entries on that side. Add goes from 29.0 to 659.8 ns and cancel from 32.9 to 623.9 ns between 100 and 10,000 levels.
-- **Matching is close.** Matching only touches the top of the heap, so the heap book stays within about 1.4x to 1.5x of the ladder even at 10,000 levels.
+- The heap has to scan its price entries on every add and cancel, because a heap cannot search by price. That is why those two workloads are 30x to 43x slower at this size.
+- The tick ladder indexes straight to the price slot, so its cost does not depend on how many levels exist.
+
 
 ## Limits of this benchmark
-
-- Every level in these workloads is occupied, so the heap holds about L/2 entries per side. A real book usually has fewer active levels, which would favor the heap.
-- The ladder's weak spot is not tested. When the best level empties, the ladder scans forward for the next occupied slot, and here the occupied levels are next to each other, so that scan is short. A sparse book with big gaps would cost the ladder more.
-- Tick cancel gets slightly faster as levels increase (18.1, 15.7, 14.7 ns). The code does the same work at every size, so I can't explain this from the algorithm. It is probably a memory or cache effect, and I haven't verified it.
+- The ladder's weak spot is not tested. When the best level empties, the ladder scans forward to the next occupied slot. Here the occupied levels are next to each other, so that scan is short. A sparse book with big gaps would cost the ladder more.
 
 
 ## limitations
