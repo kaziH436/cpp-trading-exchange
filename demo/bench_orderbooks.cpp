@@ -157,6 +157,8 @@ void BM_AddMatching(benchmark::State& state) {
         state.SkipWithError("AddMatching: an order did not fully match, the benchmark is not measuring what it says");
     }
     finish(state, timed, kBatch, sink);
+    const double matches = static_cast<double>(kBatch) * state.iterations();
+    state.counters["matches/sec"] = matches / timed;
 }
 
 // ---- 3. Cancel -------------------------------------------------------------------------
