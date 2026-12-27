@@ -170,8 +170,6 @@ Time priority comes from the list: A is oldest at 100, so it trades first. A new
 Google Benchmark results for two order book data structures at 10,000 price levels. Both books use the same `Order` and the same `MemPool`.
 
 
-![Order book: cost per operation by workload](order_book_chart.png)
-
 ## Numbers behind the chart
 
 Median `ns_per_op` of 5 repetitions at 10,000 price levels (lower is faster).
